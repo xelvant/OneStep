@@ -1,0 +1,36 @@
+// Finds the maximum-magnitude velocity in each 16x16 tile.
+// Ported from CryoTheatre; storage formats widened to rgba16f.
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba16f) readonly uniform image2D velocityIn;
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D tileMaxOut;
+
+void main() {
+    ivec2 tileCoord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 tileSize = imageSize(tileMaxOut);
+    if (tileCoord.x >= tileSize.x || tileCoord.y >= tileSize.y) return;
+
+    ivec2 srcSize = imageSize(velocityIn);
+    ivec2 tileOrigin = tileCoord * 16;
+
+    vec2 maxVelocity = vec2(0.0);
+    float maxMagSq = 0.0;
+
+    for (int y = 0; y < 16; y++) {
+        for (int x = 0; x < 16; x++) {
+            ivec2 px = tileOrigin + ivec2(x, y);
+            if (px.x >= srcSize.x || px.y >= srcSize.y) continue;
+
+            vec2 v = imageLoad(velocityIn, px).xy;
+            float magSq = dot(v, v);
+            if (magSq > maxMagSq) {
+                maxMagSq = magSq;
+                maxVelocity = v;
+            }
+        }
+    }
+
+    imageStore(tileMaxOut, tileCoord, vec4(maxVelocity, 0.0, 1.0));
+}

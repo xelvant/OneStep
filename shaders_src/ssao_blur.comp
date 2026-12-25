@@ -1,0 +1,62 @@
+// SSAO_BLUR.COMP
+// Separable bilateral blur of the raw AO, edge-aware on view-space depth.
+// binding 0 = storage image (output), 1 = sampler (AO input), 2 = sampler (world position).
+// Push constants: view matrix (64 bytes) + direction in texels, radius, pad.
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba16f) writeonly uniform image2D aoOut;
+layout(set = 0, binding = 1) uniform sampler2D aoIn;
+layout(set = 0, binding = 2) uniform sampler2D gPosition;
+
+layout(push_constant) uniform PC {
+    mat4 viewMatrix;   // world -> view (used to get true view-space depth)
+    vec2 direction;    // blur direction in texels (1,0) or (0,1)
+    float radius;      // blur radius in texels
+    float pad;
+} pc;
+
+float viewDepth(vec2 uv) {
+    vec3 worldPos = texture(gPosition, uv).xyz;
+    if (abs(worldPos.z) > 1e6) return 1e6;  // sky — treat as far
+    return (pc.viewMatrix * vec4(worldPos, 1.0)).z;  // negative in front of camera
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(aoOut);
+    if (coord.x >= size.x || coord.y >= size.y) return;
+
+    vec2 uv = (vec2(coord) + 0.5) / vec2(size);
+    float centerDepth = viewDepth(uv);
+
+    float sum = 0.0;
+    float weightSum = 0.0;
+
+    const float depthSigma = 0.25;  // depth difference that halves the bilateral weight
+    const float sigma = 4.0;
+
+    int r = int(round(pc.radius));
+    for (int i = -r; i <= r; i++) {
+        vec2 off = pc.direction * float(i);
+        vec2 sampleUv = uv + off / vec2(size);
+        if (sampleUv.x < 0.0 || sampleUv.x > 1.0 || sampleUv.y < 0.0 || sampleUv.y > 1.0) continue;
+
+        float sampleAO = texture(aoIn, sampleUv).r;
+        float sampleDepth = viewDepth(sampleUv);
+
+        float spatial = exp(-float(i * i) / (2.0 * sigma * sigma));
+        float depthDiff = abs(sampleDepth - centerDepth);
+        float bilateral = exp(-(depthDiff * depthDiff) / (2.0 * depthSigma * depthSigma));
+        // hard depth edge cutoff (halves pixel silhouette bleeding)
+        bilateral *= smoothstep(1.0, 0.4, depthDiff);
+
+        float w = spatial * bilateral;
+        sum += sampleAO * w;
+        weightSum += w;
+    }
+
+    float ao = weightSum > 1e-5 ? sum / weightSum : texture(aoIn, uv).r;
+    imageStore(aoOut, coord, vec4(ao, 0.0, 0.0, 0.0));
+}

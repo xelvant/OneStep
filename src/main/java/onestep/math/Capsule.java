@@ -1,0 +1,2 @@
+package onestep.math;
+public final class Capsule { public Vec3 a,b; public float radius; public Capsule(){ a=new Vec3(); b=new Vec3(0,1,0); radius=0.5f; } public Capsule(float r,float h){ a=new Vec3(); b=new Vec3(0,h,0); radius=r; } }

@@ -1,0 +1,55 @@
+// Depth-aware dilation of motion vectors into disoccluded pixels.
+// Ported from CryoTheatre; storage formats widened to rgba16f.
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba16f) readonly uniform image2D velocityIn;
+layout(set = 0, binding = 1) uniform sampler2D depthTex;
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D dilatedOut;
+
+layout(push_constant) uniform PC {
+    vec2 screenSize;
+} pc;
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(dilatedOut);
+    if (coord.x >= size.x || coord.y >= size.y) return;
+
+    vec2 centerVel = imageLoad(velocityIn, coord).xy;
+    float centerDepth = texelFetch(depthTex, coord, 0).r;
+    if (dot(centerVel, centerVel) > 0.000001) {
+        imageStore(dilatedOut, coord, vec4(centerVel, 0.0, 1.0));
+        return;
+    }
+
+    vec2 bestVel = vec2(0.0);
+    float bestMagSq = 0.0;
+    float bestDist = 1e10;
+
+    const int RADIUS = 5;
+    for (int dy = -RADIUS; dy <= RADIUS; dy++) {
+        for (int dx = -RADIUS; dx <= RADIUS; dx++) {
+            if (dx == 0 && dy == 0) continue;
+            ivec2 neighbor = coord + ivec2(dx, dy);
+            if (neighbor.x < 0 || neighbor.y < 0 || neighbor.x >= size.x || neighbor.y >= size.y) continue;
+
+            vec2 nv = imageLoad(velocityIn, neighbor).xy;
+            float magSq = dot(nv, nv);
+            if (magSq < 0.000001) continue;
+
+            float nd = texelFetch(depthTex, neighbor, 0).r;
+            if (abs(centerDepth - nd) < 0.001) {
+                float dist = float(dx * dx + dy * dy);
+                if (magSq > bestMagSq || (magSq == bestMagSq && dist < bestDist)) {
+                    bestMagSq = magSq;
+                    bestVel = nv;
+                    bestDist = dist;
+                }
+            }
+        }
+    }
+
+    imageStore(dilatedOut, coord, vec4(bestVel, 0.0, 1.0));
+}

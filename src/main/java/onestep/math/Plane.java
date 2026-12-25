@@ -1,0 +1,2 @@
+package onestep.math;
+public final class Plane { public Vec3 normal; public float d; public Plane(){ normal=new Vec3(0,1,0); d=0; } public Plane(Vec3 n,float d){ normal=new Vec3(n).norm(); this.d=d; } }

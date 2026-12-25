@@ -1,0 +1,2 @@
+package onestep.math;
+public final class Sphere { public Vec3 center; public float radius; public Sphere(){ center=new Vec3(); radius=1; } public Sphere(Vec3 c,float r){ center=new Vec3(c); radius=r; } }

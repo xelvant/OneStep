@@ -1,0 +1,125 @@
+// SSAO.COMP
+// Half-res screen-space ambient occlusion (Crytek-style). Works in view space.
+// binding 0 = storage image (R16 AO), 1 = sampler (world position),
+// 2 = sampler (world normal). Push constants carry the view matrix + params.
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba16f) writeonly uniform image2D aoOut;
+layout(set = 0, binding = 1) uniform sampler2D gPosition;
+layout(set = 0, binding = 2) uniform sampler2D gNormal;
+
+layout(push_constant) uniform PC {
+    mat4 viewMatrix;  // world -> view (rotation + translation)
+    vec4 projParams;  // tanHalfFovY, aspect, near, radius
+    vec4 aoParams;    // bias, intensity, contrast, unused
+} pc;
+
+const int SSAO_KERNEL_SIZE = 64;
+const int SSAO_NOISE_SIZE = 4;
+
+// precomputed kernel (uniform hemisphere, scaled by radius, distances packed in w)
+const vec4 SSAO_KERNEL[64] = vec4[](
+    vec4( 0.2306,  0.4506,  0.8628, 0.0786), vec4(-0.3704,  0.4582,  0.8080, 0.0483),
+    vec4( 0.4232, -0.4244,  0.8004, 0.0356), vec4(-0.1533, -0.5795,  0.8005, 0.0910),
+    vec4( 0.6869,  0.3222,  0.6513, 0.0522), vec4(-0.6224, -0.4686,  0.6267, 0.0698),
+    vec4( 0.0265,  0.7654,  0.6430, 0.0384), vec4(-0.6821,  0.1510,  0.7154, 0.0271),
+    vec4( 0.3650, -0.7289,  0.5793, 0.0483), vec4(-0.1560,  0.7604,  0.6303, 0.0477),
+    vec4( 0.5819,  0.4544,  0.6745, 0.0703), vec4(-0.3718, -0.6425,  0.6700, 0.0817),
+    vec4( 0.8478,  0.1874,  0.4962, 0.0384), vec4(-0.7500, -0.3453,  0.5640, 0.0247),
+    vec4( 0.0887, -0.9434,  0.3199, 0.0347), vec4(-0.1820,  0.9245,  0.3349, 0.0277),
+    vec4( 0.2134,  0.3168,  0.9242, 0.0631), vec4(-0.4682,  0.3050,  0.8293, 0.0248),
+    vec4( 0.6375, -0.1201,  0.7610, 0.0448), vec4(-0.5897, -0.5853,  0.5563, 0.0874),
+    vec4( 0.5114,  0.8091,  0.2892, 0.0293), vec4(-0.9467, -0.1686,  0.2746, 0.0304),
+    vec4( 0.3318, -0.8828,  0.3328, 0.0752), vec4(-0.0402,  0.9529,  0.3005, 0.0605),
+    vec4( 0.9015, -0.2777,  0.3317, 0.0390), vec4(-0.6895,  0.6132,  0.3850, 0.0480),
+    vec4( 0.7032,  0.5076,  0.4976, 0.0822), vec4(-0.2478, -0.8626,  0.4411, 0.0543),
+    vec4( 0.9653,  0.1849,  0.1846, 0.0514), vec4(-0.5352, -0.5441,  0.6461, 0.0531),
+    vec4( 0.3944, -0.8207,  0.4135, 0.0607), vec4(-0.0054,  0.8233,  0.5676, 0.0572),
+    vec4( 0.4728,  0.7642,  0.4385, 0.0400), vec4(-0.7933, -0.2903,  0.5350, 0.0476),
+    vec4( 0.4273, -0.6980,  0.5746, 0.0435), vec4(-0.0940,  0.9796,  0.1770, 0.0710),
+    vec4( 0.6738,  0.6170,  0.4067, 0.0874), vec4(-0.7280,  0.4604,  0.5078, 0.0431),
+    vec4( 0.4861, -0.8643,  0.1295, 0.0495), vec4(-0.5241,  0.6487,  0.5518, 0.0814),
+    vec4( 0.8777,  0.3983,  0.2663, 0.0530), vec4(-0.3814, -0.7378,  0.5571, 0.0771),
+    vec4( 0.5914, -0.7915,  0.1539, 0.0392), vec4(-0.4688,  0.8480,  0.2471, 0.0386),
+    vec4( 0.3731,  0.5252,  0.7648, 0.0250), vec4(-0.3000, -0.3306,  0.8950, 0.0457),
+    vec4( 0.7557, -0.6266,  0.1899, 0.0383), vec4(-0.9589, -0.0527,  0.2788, 0.0708),
+    vec4( 0.2752, -0.8615,  0.4265, 0.0296), vec4(-0.0858,  0.5942,  0.7997, 0.0769),
+    vec4( 0.9636, -0.1741,  0.2027, 0.0718), vec4(-0.3834, -0.7886,  0.4807, 0.0459),
+    vec4( 0.6206, -0.7479,  0.2360, 0.0321), vec4(-0.2914,  0.9355,  0.1994, 0.0245),
+    vec4( 0.9233,  0.3542,  0.1493, 0.0584), vec4(-0.6269, -0.4942,  0.6027, 0.0630),
+    vec4( 0.2051, -0.9459,  0.2521, 0.0417), vec4(-0.0271,  0.9930,  0.1148, 0.0299),
+    vec4( 0.9967,  0.0671,  0.0465, 0.0728), vec4(-0.4260, -0.5768,  0.6971, 0.0460),
+    vec4( 0.5826, -0.8004,  0.1423, 0.0231), vec4(-0.7005,  0.6695,  0.2472, 0.0640),
+    vec4( 0.4219,  0.8829,  0.2070, 0.0767), vec4(-0.9686, -0.1557,  0.1941, 0.0365)
+);
+
+// 4x4 tileable blue-noise-ish hashed values
+const vec2 SSAO_NOISE[16] = vec2[](
+    vec2( 0.6039,  0.5349), vec2(-0.7277, -0.6824), vec2(-0.9067,  0.4272), vec2( 0.9042,  0.4177),
+    vec2( 0.4125, -0.9099), vec2(-0.2452,  0.9695), vec2( 0.6464, -0.7629), vec2(-0.7330,  0.6801),
+    vec2( 0.9120, -0.4097), vec2(-0.4996,  0.8662), vec2( 0.1160, -0.9933), vec2( 0.7814,  0.6239),
+    vec2(-0.8615,  0.5077), vec2( 0.1354, -0.9908), vec2(-0.9023,  0.4311), vec2( 0.7713,  0.6365)
+);
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(aoOut);
+    if (coord.x >= size.x || coord.y >= size.y) return;
+
+    vec2 uv = (vec2(coord) + 0.5) / vec2(size);
+    vec3 worldPos = texture(gPosition, uv).xyz;
+    vec3 worldNormal = texture(gNormal, uv).xyz;
+
+    if (abs(worldPos.z) > 1e6) {
+        imageStore(aoOut, coord, vec4(1.0, 0.0, 0.0, 0.0));  // sky = full occlusion-free
+        return;
+    }
+
+    vec3 viewPos = (pc.viewMatrix * vec4(worldPos, 1.0)).xyz;
+    vec3 viewNormal = normalize((pc.viewMatrix * vec4(worldNormal, 0.0)).xyz);
+
+    vec2 noiseCoord = vec2(coord % ivec2(SSAO_NOISE_SIZE));
+    vec3 randomVec = vec3(SSAO_NOISE[int(noiseCoord.y) * SSAO_NOISE_SIZE + int(noiseCoord.x)], 0.0);
+
+    // tangent space basis oriented to the surface normal
+    vec3 tangent = normalize(randomVec - viewNormal * dot(randomVec, viewNormal));
+    vec3 bitangent = cross(viewNormal, tangent);
+    mat3 tbn = mat3(tangent, bitangent, viewNormal);
+
+    float radius = pc.projParams.w;
+    float bias = pc.aoParams.x;
+    float occlusion = 0.0;
+
+    for (int i = 0; i < SSAO_KERNEL_SIZE; i++) {
+        vec4 k = SSAO_KERNEL[i];
+        vec3 sampleViewPos = viewPos + tbn * (k.xyz * k.w * radius);
+
+        // project the sample into the half-res screen (correct perspective mapping)
+        if (sampleViewPos.z >= -0.05) continue;  // behind the camera
+        // OneStep flips projected Y for Vulkan, so view +Y maps toward uv 0.
+        vec2 sampleUv = vec2(
+            pc.projParams.x * pc.projParams.y * sampleViewPos.x / -sampleViewPos.z * 0.5 + 0.5,
+            0.5 - pc.projParams.x * sampleViewPos.y / -sampleViewPos.z * 0.5);
+        if (sampleUv.x < 0.0 || sampleUv.x > 1.0 || sampleUv.y < 0.0 || sampleUv.y > 1.0) continue;
+
+        vec3 sampleWorld = texture(gPosition, sampleUv).xyz;
+        if (abs(sampleWorld.z) > 1e6) continue;  // sky samples occlude nothing
+        vec3 sView = (pc.viewMatrix * vec4(sampleWorld, 1.0)).xyz;
+
+        // edge-aware range check in view depth; occlusion = surface is meaningfully closer than sample point
+        float rangeCheck = smoothstep(0.0, 1.0, radius * k.w / abs(viewPos.z - sView.z) - 1.0);
+        occlusion += ((sView.z - bias) >= sampleViewPos.z ? 1.0 : 0.0) * rangeCheck;
+    }
+
+    occlusion = 1.0 - occlusion / float(SSAO_KERNEL_SIZE);
+
+    // contrast + intensity curve
+    float contrast = pc.aoParams.z;
+    occlusion = pow(occlusion, contrast);
+    float intensity = pc.aoParams.y;
+    occlusion = mix(1.0, occlusion, intensity);
+
+    imageStore(aoOut, coord, vec4(occlusion, 0.0, 0.0, 0.0));
+}
